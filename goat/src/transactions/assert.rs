@@ -6,7 +6,7 @@ use musig2::{errors::SigningError, AggNonce, PartialSignature, SecNonce};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    assert_scripts::{Label, OperatorAssertSecretKey, INPUT_WIRE_NUM},
+    assert_scripts::{Label, INPUT_WIRE_NUM},
     connectors::{
         assert_connectors::{ProverConnector, VerifierConnector},
         base::TaprootConnector,
@@ -78,9 +78,7 @@ impl OperatorAssertTransaction {
         for verifier_connector in verifier_connectors {
             let assert_output = TxOut {
                 value: Amount::from_sat(verifier_assert_input_amount()),
-                script_pubkey: verifier_connector
-                    .generate_taproot_address()
-                    .script_pubkey(),
+                script_pubkey: verifier_connector.generate_taproot_address().script_pubkey(),
             };
             total_output_amount -= assert_output.value;
             txouts.push(assert_output);
@@ -111,13 +109,12 @@ impl OperatorAssertTransaction {
 
     pub fn operator_commit_proof(
         &mut self,
-        wots_sk: &OperatorAssertSecretKey,
         connector_c: &ConnectorC,
-        proof: &[u8; 64],
+        lamport_signature: &[[u8; 16]],
     ) -> Result<(), Error> {
         let input_index = 0;
         let leaf_index = 1;
-        match connector_c.generate_leaf_1_unlock_data(wots_sk, proof) {
+        match connector_c.generate_leaf_1_unlock_data(lamport_signature) {
             Ok(wit) => {
                 populate_taproot_input_witness(
                     self.tx_mut(),
@@ -199,9 +196,7 @@ impl VerifierAssertTransaction {
             },
             prev_outs: vec![TxOut {
                 value: input_0.amount,
-                script_pubkey: verifier_connector
-                    .generate_taproot_address()
-                    .script_pubkey(),
+                script_pubkey: verifier_connector.generate_taproot_address().script_pubkey(),
             }],
             prev_scripts: vec![verifier_connector.generate_taproot_leaf_script(input_0_leaf)],
         })
@@ -336,9 +331,7 @@ impl DisproveTransaction {
         let spend_info = prover_connector.generate_taproot_spend_info();
         let tx_mut = self.tx_mut();
         // Push signature to witness
-        tx_mut.input[input_index]
-            .witness
-            .push(input_0_sig.serialize());
+        tx_mut.input[input_index].witness.push(input_0_sig.serialize());
 
         // Push script + control block
         push_taproot_leaf_script_and_control_block_to_witness(
@@ -379,9 +372,7 @@ impl DisproveTransaction {
         let spend_info = connector_d.generate_taproot_spend_info();
         let tx_mut = self.tx_mut();
         // Push signature to witness
-        tx_mut.input[input_index]
-            .witness
-            .push(input_1_sig.serialize());
+        tx_mut.input[input_index].witness.push(input_1_sig.serialize());
 
         // Push script + control block
         push_taproot_leaf_script_and_control_block_to_witness(
@@ -430,10 +421,7 @@ impl DisproveTransaction {
                 sighash_type,
                 partial_signatures[sig_index].clone(),
             ) {
-                Ok(sig) => bitcoin::taproot::Signature {
-                    signature: sig.into(),
-                    sighash_type,
-                },
+                Ok(sig) => bitcoin::taproot::Signature { signature: sig.into(), sighash_type },
                 Err(_) => return Err(Error::Other("Failed to aggregate signatures")),
             };
         }
@@ -451,10 +439,7 @@ impl DisproveTransaction {
                 sighash_type,
                 partial_signatures[sig_index].clone(),
             ) {
-                Ok(sig) => bitcoin::taproot::Signature {
-                    signature: sig.into(),
-                    sighash_type,
-                },
+                Ok(sig) => bitcoin::taproot::Signature { signature: sig.into(), sighash_type },
                 Err(_) => return Err(Error::Other("Failed to aggregate signatures")),
             };
         }
@@ -485,25 +470,26 @@ impl BaseTransaction for DisproveTransaction {
 pub fn wrongly_challenged(
     prover_connector: &ProverConnector,
     input_0: &Input,
-    final_msgs: &[Label],
+    finalized_index: usize,
+    final_msg: &Label,
 ) -> Result<TxIn, Error> {
-    if final_msgs.len() != prover_connector.hashlocks.len() {
-        return Err(Error::Other(
-            "Invalid hashlock preimage length for ProverConnector.",
-        ));
+    if finalized_index >= prover_connector.hashlocks.len() {
+        return Err(Error::Other("Invalid finalized index for ProverConnector."));
     }
     let leaf_index = 0;
-    let unlock_data = final_msgs.to_vec();
+    let unlock_data = vec![
+        final_msg.clone(),
+        bitvm::signatures::utils::bitcoin_representation(finalized_index as i32),
+    ];
     let witness_script = script! {
-        { unlock_data.clone() }
+        { final_msg.clone() }
+        { finalized_index }
     };
     let script = prover_connector.generate_taproot_leaf_script(leaf_index);
     let verification_script = witness_script.push_script(script.clone());
     let exec_result = execute_script(verification_script);
     if !exec_result.success {
-        return Err(Error::Other(
-            "Invalid hashlock preimage for ProverConnector.",
-        ));
+        return Err(Error::Other("Invalid hashlock preimage for ProverConnector."));
     }
 
     let mut txin = prover_connector.generate_taproot_leaf_tx_in(leaf_index, input_0);

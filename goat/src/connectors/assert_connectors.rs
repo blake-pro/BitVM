@@ -19,8 +19,7 @@ use super::{
 pub struct VerifierConnector {
     pub network: Network,
     pub n_of_n_taproot_public_key: XOnlyPublicKey,
-    #[serde(with = "BigArray")]
-    pub operator_wots_public_key: OperatorAssertPublicKey,
+    pub operator_assert_public_key: OperatorAssertPublicKey,
     #[serde(with = "BigArray")]
     pub label_hashes: [WireHash; INPUT_WIRE_NUM],
 }
@@ -29,19 +28,19 @@ impl VerifierConnector {
     pub fn new(
         network: Network,
         n_of_n_taproot_public_key: &XOnlyPublicKey,
-        operator_wots_public_key: &OperatorAssertPublicKey,
+        operator_assert_public_key: &OperatorAssertPublicKey,
         label_hashes: [WireHash; INPUT_WIRE_NUM],
     ) -> Self {
         VerifierConnector {
             network,
             n_of_n_taproot_public_key: *n_of_n_taproot_public_key,
-            operator_wots_public_key: *operator_wots_public_key,
+            operator_assert_public_key: operator_assert_public_key.clone(),
             label_hashes,
         }
     }
 
     fn generate_taproot_leaf_0_script(&self) -> ScriptBuf {
-        verify_verifier_assert_script_512_wire(&self.operator_wots_public_key, &self.label_hashes)
+        verify_verifier_assert_script_lamport(&self.operator_assert_public_key, &self.label_hashes)
             .compile()
     }
 
@@ -54,9 +53,11 @@ impl VerifierConnector {
         labels: [Label; INPUT_WIRE_NUM],
         operator_assertion: &RawWitness,
     ) -> Result<Vec<Vec<u8>>, Error> {
-        let mut witness = Vec::with_capacity(operator_assertion.len() + INPUT_WIRE_NUM);
+        let mut witness = Vec::with_capacity(
+            operator_assertion.len() + INPUT_WIRE_NUM / LAMPORT_FRAGMENTS_PER_STACK_ITEM,
+        );
         witness.extend(operator_assertion.iter().cloned());
-        witness.extend(labels);
+        witness.extend(pack_labels_for_forward_read(&labels));
         let witness_script = script! {
             { witness.clone() }
         };
@@ -93,10 +94,7 @@ impl TaprootConnector for VerifierConnector {
     }
 
     fn generate_taproot_address(&self) -> Address {
-        Address::p2tr_tweaked(
-            self.generate_taproot_spend_info().output_key(),
-            self.network,
-        )
+        Address::p2tr_tweaked(self.generate_taproot_spend_info().output_key(), self.network)
     }
 }
 
@@ -113,10 +111,7 @@ impl ProverConnector {
         n_of_n_taproot_public_key: XOnlyPublicKey,
         hashlocks: Vec<LabelHash>,
     ) -> Self {
-        assert!(
-            !hashlocks.is_empty(),
-            "ProverConnector requires at least one hashlock"
-        );
+        assert!(!hashlocks.is_empty(), "ProverConnector requires at least one hashlock");
         ProverConnector {
             network,
             n_of_n_taproot_public_key,
@@ -126,7 +121,7 @@ impl ProverConnector {
     }
 
     fn generate_taproot_leaf_0_script(&self) -> ScriptBuf {
-        wrongly_challenged_hashlocks_script(&self.hashlocks).compile()
+        wrongly_challenged_selected_hashlock_script(&self.hashlocks).compile()
     }
 
     fn generate_taproot_leaf_0_tx_in(&self, input: &Input) -> TxIn {
@@ -173,9 +168,6 @@ impl TaprootConnector for ProverConnector {
     }
 
     fn generate_taproot_address(&self) -> Address {
-        Address::p2tr_tweaked(
-            self.generate_taproot_spend_info().output_key(),
-            self.network,
-        )
+        Address::p2tr_tweaked(self.generate_taproot_spend_info().output_key(), self.network)
     }
 }

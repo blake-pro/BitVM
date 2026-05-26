@@ -1,11 +1,13 @@
 use crate::wots::{Wots, Wots64, Wots96};
-use bitvm::{signatures::WinternitzSecret, treepp::*};
+use bitvm::treepp::*;
 use serde::{Deserialize, Serialize};
 
-pub const INPUT_WIRE_NUM: usize = 512;
-pub const PROVER_SIG_LEN: usize = 2 * Wots64::TOTAL_DIGIT_LEN as usize;
-pub type OperatorAssertSecretKey = WinternitzSecret;
-pub type OperatorAssertPublicKey = <Wots64 as Wots>::PublicKey;
+pub const INPUT_WIRE_NUM: usize = 508;
+pub const LAMPORT_FRAGMENT_BYTES: usize = 16;
+pub const LAMPORT_FRAGMENTS_PER_STACK_ITEM: usize = 2;
+pub const PROVER_SIG_LEN: usize = INPUT_WIRE_NUM / LAMPORT_FRAGMENTS_PER_STACK_ITEM;
+pub type OperatorAssertSecretKey = Vec<[[u8; 16]; 2]>;
+pub type OperatorAssertPublicKey = Vec<[[u8; 20]; 4]>;
 
 pub type Label = Vec<u8>;
 pub type LabelHash = [u8; 20];
@@ -20,22 +22,173 @@ pub fn label_hash(label: &Label) -> LabelHash {
     hash160::Hash::hash(label).to_byte_array()
 }
 
+pub fn lamport_public_key(secret_key: &OperatorAssertSecretKey) -> OperatorAssertPublicKey {
+    assert_eq!(secret_key.len(), INPUT_WIRE_NUM);
+    secret_key
+        .chunks_exact(LAMPORT_FRAGMENTS_PER_STACK_ITEM)
+        .map(|pair| {
+            std::array::from_fn(|selection| {
+                let mut preimage = pair[0][selection & 1].to_vec();
+                preimage.extend_from_slice(&pair[1][(selection >> 1) & 1]);
+                label_hash(&preimage)
+            })
+        })
+        .collect()
+}
+
+pub fn lamport_sign(secret_key: &OperatorAssertSecretKey, bits: &[bool]) -> Vec<Vec<u8>> {
+    assert_eq!(secret_key.len(), INPUT_WIRE_NUM);
+    assert_eq!(bits.len(), INPUT_WIRE_NUM);
+    secret_key
+        .chunks_exact(LAMPORT_FRAGMENTS_PER_STACK_ITEM)
+        .zip(bits.chunks_exact(LAMPORT_FRAGMENTS_PER_STACK_ITEM))
+        .map(|(pair, selected)| {
+            let mut preimage = pair[0][usize::from(selected[0])].to_vec();
+            preimage.extend_from_slice(&pair[1][usize::from(selected[1])]);
+            preimage
+        })
+        .collect()
+}
+
+pub fn pack_lamport_fragments(fragments: &[[u8; 16]]) -> Vec<Vec<u8>> {
+    assert_eq!(fragments.len(), INPUT_WIRE_NUM);
+    fragments
+        .chunks_exact(LAMPORT_FRAGMENTS_PER_STACK_ITEM)
+        .map(|chunk| chunk.iter().flat_map(|fragment| fragment.iter().copied()).collect())
+        .collect()
+}
+
+pub fn pack_labels_for_forward_read(labels: &[Label]) -> Vec<Vec<u8>> {
+    assert_eq!(labels.len(), INPUT_WIRE_NUM);
+    assert!(labels.iter().all(|label| label.len() == LAMPORT_FRAGMENT_BYTES));
+    labels.iter().rev().cloned().collect()
+}
+
 fn label_hash_script() -> Script {
     script! {
         OP_HASH160
     }
 }
 
+pub fn wrongly_challenged_hashlock_script(hashlock: &LabelHash) -> Script {
+    script! {
+        { label_hash_script() }
+        { hashlock.to_vec() }
+        OP_EQUALVERIFY
+        OP_TRUE
+    }
+}
+
 pub fn wrongly_challenged_hashlocks_script(hashlocks: &[LabelHash]) -> Script {
-    assert!(
-        !hashlocks.is_empty(),
-        "wrongly challenged script requires at least one hashlock"
-    );
+    assert!(!hashlocks.is_empty(), "wrongly challenged script requires at least one hashlock");
     script! {
         for hashlock in hashlocks.iter().rev() {
             { label_hash_script() }
             { hashlock.to_vec() }
             OP_EQUALVERIFY
+        }
+        OP_TRUE
+    }
+}
+
+pub fn wrongly_challenged_selected_hashlock_script(hashlocks: &[LabelHash]) -> Script {
+    assert!(!hashlocks.is_empty(), "wrongly challenged script requires at least one hashlock");
+    script! {
+        for (index, hashlock) in hashlocks.iter().enumerate() {
+            OP_DUP
+            { index }
+            OP_EQUAL
+            OP_IF
+                OP_DROP
+                { wrongly_challenged_hashlock_script(hashlock) }
+            OP_ELSE
+        }
+        OP_DROP
+        OP_FALSE
+        for _ in hashlocks {
+            OP_ENDIF
+        }
+    }
+}
+
+pub fn verify_prover_assert_script_lamport(
+    prover_lamport_pubkey: &OperatorAssertPublicKey,
+) -> Script {
+    assert_eq!(prover_lamport_pubkey.len(), INPUT_WIRE_NUM / LAMPORT_FRAGMENTS_PER_STACK_ITEM);
+    script! {
+        for group in prover_lamport_pubkey.iter().rev() {
+            OP_DUP
+            { label_hash_script() }
+            { group[0].to_vec() }
+            OP_EQUAL
+            OP_TOALTSTACK
+            OP_DUP
+            { label_hash_script() }
+            { group[1].to_vec() }
+            OP_EQUAL
+            OP_TOALTSTACK
+            OP_DUP
+            { label_hash_script() }
+            { group[2].to_vec() }
+            OP_EQUAL
+            OP_TOALTSTACK
+            { label_hash_script() }
+            { group[3].to_vec() }
+            OP_EQUAL
+            OP_FROMALTSTACK
+            OP_BOOLOR
+            OP_FROMALTSTACK
+            OP_BOOLOR
+            OP_FROMALTSTACK
+            OP_BOOLOR
+            OP_VERIFY
+        }
+        OP_TRUE
+    }
+}
+
+pub fn verify_verifier_assert_script_lamport(
+    prover_lamport_pubkey: &OperatorAssertPublicKey,
+    label_hashes: &[WireHash; INPUT_WIRE_NUM],
+) -> Script {
+    assert_eq!(prover_lamport_pubkey.len(), INPUT_WIRE_NUM / LAMPORT_FRAGMENTS_PER_STACK_ITEM);
+    script! {
+        for wire_hash in label_hashes.iter() {
+            OP_DUP
+            { label_hash_script() }
+            { wire_hash.true_label_hash.to_vec() }
+            OP_EQUAL
+            OP_IF
+                OP_DROP
+                { 1 }
+            OP_ELSE
+                { label_hash_script() }
+                { wire_hash.false_label_hash.to_vec() }
+                OP_EQUALVERIFY
+                { 0 }
+            OP_ENDIF
+            OP_TOALTSTACK
+        }
+        for group in prover_lamport_pubkey.iter().rev() {
+            OP_FROMALTSTACK
+            OP_IF
+                OP_FROMALTSTACK
+                OP_IF
+                    { group[3].to_vec() }
+                OP_ELSE
+                    { group[2].to_vec() }
+                OP_ENDIF
+            OP_ELSE
+                OP_FROMALTSTACK
+                OP_IF
+                    { group[1].to_vec() }
+                OP_ELSE
+                    { group[0].to_vec() }
+                OP_ENDIF
+            OP_ENDIF
+                OP_SWAP
+                { label_hash_script() }
+                OP_EQUALVERIFY
         }
         OP_TRUE
     }
@@ -170,13 +323,7 @@ mod tests {
             false_label_hash: label_hash(&false_labels[i]),
         });
         let selected_labels: Vec<Vec<u8>> = (0..512)
-            .map(|i| {
-                if bits[i] {
-                    true_labels[i].clone()
-                } else {
-                    false_labels[i].clone()
-                }
-            })
+            .map(|i| if bits[i] { true_labels[i].clone() } else { false_labels[i].clone() })
             .collect();
 
         let s = script! {
@@ -188,21 +335,15 @@ mod tests {
         };
         println!("verifier assert full script size: {}", s.len());
         let result = execute_script(s);
-        println!(
-            "verifier assert max stack item size: {:?}",
-            result.stats.max_nb_stack_items
-        );
+        println!("verifier assert max stack item size: {:?}", result.stats.max_nb_stack_items);
         assert!(result.success);
         assert_eq!(result.final_stack.len(), 1);
     }
 
     #[test]
     fn test_wrongly_challenged_script_multiple_hashlocks() {
-        let labels = [
-            b"first preimage".to_vec(),
-            b"second preimage".to_vec(),
-            b"third preimage".to_vec(),
-        ];
+        let labels =
+            [b"first preimage".to_vec(), b"second preimage".to_vec(), b"third preimage".to_vec()];
         let hashlocks: Vec<LabelHash> = labels.iter().map(label_hash).collect();
 
         let s = script! {
@@ -212,6 +353,82 @@ mod tests {
         let result = execute_script(s);
         assert!(result.success);
         assert_eq!(result.final_stack.len(), 1);
+    }
+
+    #[test]
+    fn test_native_lamport_assert_and_challenge_uses_508_wires() {
+        assert_eq!(INPUT_WIRE_NUM, 508);
+        let secrets: OperatorAssertSecretKey = (0..INPUT_WIRE_NUM)
+            .map(|wire| {
+                let mut zero = [0x30; 16];
+                let mut one = [0x31; 16];
+                zero[0] = (wire & 0xff) as u8;
+                one[0] = (wire & 0xff) as u8;
+                [zero, one]
+            })
+            .collect();
+        let public_key = lamport_public_key(&secrets);
+        let bits = (0..INPUT_WIRE_NUM).map(|wire| wire % 3 == 0).collect::<Vec<_>>();
+        let signature = lamport_sign(&secrets, &bits);
+        let labels = bits
+            .iter()
+            .enumerate()
+            .map(|(wire, bit)| {
+                let mut label = vec![if *bit { 0x54 } else { 0x46 }; 16];
+                label[0] = (wire & 0xff) as u8;
+                label
+            })
+            .collect::<Vec<_>>();
+        let label_hashes = std::array::from_fn(|wire| {
+            let mut false_label = vec![0x46; 16];
+            let mut true_label = vec![0x54; 16];
+            false_label[0] = (wire & 0xff) as u8;
+            true_label[0] = (wire & 0xff) as u8;
+            WireHash {
+                true_label_hash: label_hash(&true_label),
+                false_label_hash: label_hash(&false_label),
+            }
+        });
+
+        let assert_result = execute_script(script! {
+            { signature.clone() }
+            { verify_prover_assert_script_lamport(&public_key) }
+        });
+        assert!(assert_result.success);
+
+        let challenge_result = execute_script(script! {
+            { signature.clone() }
+            { pack_labels_for_forward_read(&labels) }
+            { verify_verifier_assert_script_lamport(&public_key, &label_hashes) }
+        });
+        assert!(challenge_result.success);
+
+        let mut tampered_signature = signature;
+        tampered_signature[0][0] ^= 1;
+        let tampered_result = execute_script(script! {
+            { tampered_signature }
+            { verify_prover_assert_script_lamport(&public_key) }
+        });
+        assert!(!tampered_result.success);
+    }
+
+    #[test]
+    fn test_wrongly_challenged_script_accepts_one_selected_preimage() {
+        let selected = b"selected finalized preimage".to_vec();
+        let wrong = b"wrong finalized preimage".to_vec();
+        let hashlock = label_hash(&selected);
+
+        let valid = execute_script(script! {
+            { selected }
+            { wrongly_challenged_hashlock_script(&hashlock) }
+        });
+        assert!(valid.success);
+
+        let invalid = execute_script(script! {
+            { wrong }
+            { wrongly_challenged_hashlock_script(&hashlock) }
+        });
+        assert!(!invalid.success);
     }
 
     #[test]
@@ -249,13 +466,7 @@ mod tests {
             false_label_hash: label_hash(&false_labels[i]),
         });
         let selected_labels: Vec<Vec<u8>> = (0..768)
-            .map(|i| {
-                if bits[i] {
-                    true_labels[i].clone()
-                } else {
-                    false_labels[i].clone()
-                }
-            })
+            .map(|i| if bits[i] { true_labels[i].clone() } else { false_labels[i].clone() })
             .collect();
 
         let s = script! {
@@ -267,10 +478,7 @@ mod tests {
         };
         println!("verifier assert full script size: {}", s.len());
         let result = execute_script(s);
-        println!(
-            "verifier assert max stack item size: {:?}",
-            result.stats.max_nb_stack_items
-        );
+        println!("verifier assert max stack item size: {:?}", result.stats.max_nb_stack_items);
         assert!(result.success);
         assert_eq!(result.final_stack.len(), 1);
     }

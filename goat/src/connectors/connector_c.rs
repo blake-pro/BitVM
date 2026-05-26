@@ -6,10 +6,9 @@ use bitcoin::{
 use bitvm::{chunk::api::type_conversion_utils::RawWitness, treepp::*};
 use secp256k1::SECP256K1;
 use serde::{Deserialize, Serialize};
-use serde_big_array::BigArray;
 
 use super::{
-    super::{error::Error, scripts::*, transactions::base::Input, wots::*},
+    super::{error::Error, scripts::*, transactions::base::Input},
     base::*,
 };
 
@@ -17,20 +16,19 @@ use super::{
 pub struct ConnectorC {
     pub network: Network,
     pub n_of_n_taproot_public_key: XOnlyPublicKey,
-    #[serde(with = "BigArray")]
-    pub operator_wots_public_key: OperatorAssertPublicKey,
+    pub operator_assert_public_key: OperatorAssertPublicKey,
 }
 
 impl ConnectorC {
     pub fn new(
         network: Network,
         n_of_n_taproot_public_key: &XOnlyPublicKey,
-        operator_wots_public_key: &OperatorAssertPublicKey,
+        operator_assert_public_key: &OperatorAssertPublicKey,
     ) -> Self {
         ConnectorC {
             network,
             n_of_n_taproot_public_key: *n_of_n_taproot_public_key,
-            operator_wots_public_key: *operator_wots_public_key,
+            operator_assert_public_key: operator_assert_public_key.clone(),
         }
     }
 
@@ -43,7 +41,7 @@ impl ConnectorC {
     }
 
     fn generate_taproot_leaf_1_script(&self) -> ScriptBuf {
-        verify_prover_assert_script_512_wire(&self.operator_wots_public_key).compile()
+        verify_prover_assert_script_lamport(&self.operator_assert_public_key).compile()
     }
 
     fn generate_taproot_leaf_1_tx_in(&self, input: &Input) -> TxIn {
@@ -52,27 +50,27 @@ impl ConnectorC {
 
     pub fn generate_leaf_1_unlock_data(
         &self,
-        sk: &OperatorAssertSecretKey,
-        proof: &[u8; 64],
+        signature: &[[u8; 16]],
     ) -> Result<Vec<Vec<u8>>, Error> {
-        let witness = Wots64::sign_to_raw_witness(sk, proof);
+        if signature.len() != INPUT_WIRE_NUM {
+            return Err(Error::Other("Invalid Lamport signature length for Connector-C."));
+        }
+        let witness = pack_lamport_fragments(signature);
         let witness_script = script! {
             { witness.clone() }
         };
         let verification_script = witness_script.push_script(self.generate_taproot_leaf_1_script());
         let exec_result = execute_script(verification_script);
         match exec_result.success {
-            true => Ok(witness.to_vec()),
-            false => Err(Error::Other("Invalid WOTS secret-key for Connector-C.")),
+            true => Ok(witness),
+            false => Err(Error::Other("Invalid Lamport signature for Connector-C.")),
         }
     }
 
     pub fn extract_leaf_1_raw_witness(&self, txin: &TxIn) -> Result<RawWitness, Error> {
         let witness = txin.witness.to_vec();
         if witness.len() != PROVER_SIG_LEN + 2 {
-            return Err(Error::Other(
-                "Invalid witness length for Connector-C leaf 1.",
-            ));
+            return Err(Error::Other("Invalid witness length for Connector-C leaf 1."));
         }
         Ok(remove_script_and_control_block_from_witness(witness))
     }
@@ -106,9 +104,6 @@ impl TaprootConnector for ConnectorC {
     }
 
     fn generate_taproot_address(&self) -> Address {
-        Address::p2tr_tweaked(
-            self.generate_taproot_spend_info().output_key(),
-            self.network,
-        )
+        Address::p2tr_tweaked(self.generate_taproot_spend_info().output_key(), self.network)
     }
 }
