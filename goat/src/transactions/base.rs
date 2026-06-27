@@ -84,7 +84,7 @@ pub const fn max_pegout_cost(num_watchtowers: usize, num_verifier: usize) -> u64
     max_assert_cost(num_verifier)
         + max_watchtower_challenge_cost(num_watchtowers)
         + MIN_RELAY_FEE_KICKOFF
-        + DUST_AMOUNT * 2
+        + DUST_AMOUNT * 4
 }
 
 #[derive(Serialize, Deserialize, Eq, PartialEq, Clone)]
